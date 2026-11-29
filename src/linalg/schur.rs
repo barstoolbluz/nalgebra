@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use approx::AbsDiffEq;
 use num_complex::Complex as NumComplex;
-use num_traits::identities::Zero;
+use num_traits::identities::{One, Zero};
 use simba::scalar::{ComplexField, RealField};
 use std::cmp;
 
@@ -369,25 +369,27 @@ where
                 m += 1;
             } else {
                 // Solve the 2x2 eigenvalue subproblem.
-                let hmm = t[(m, m)].clone();
-                let hnm = t[(n, m)].clone();
-                let hmn = t[(m, n)].clone();
-                let hnn = t[(n, n)].clone();
-
-                // NOTE: use the same algorithm as in compute_2x2_eigvals.
-                let val = (hmm.clone() - hnn.clone()) * crate::convert(0.5);
-                let discr = hnm * hmn + val.clone() * val;
-
-                // All 2x2 blocks have negative discriminant because we already decoupled those
-                // with positive eigenvalues.
-                let sqrt_discr = NumComplex::new(T::zero(), (-discr).sqrt());
-
-                let half_tra = (hnn + hmm) * crate::convert(0.5);
-                out[m] = MaybeUninit::new(
+                let ([hmm, hmn, hnm, hnn], block_scale) =
+                    scaled_2x2_entries(&t.fixed_view::<2, 2>(m, m));
+                let half_tra = half_sum(hmm.clone(), hnn.clone());
+                let delta = half_sum(hmm, -hnn);
+                let (discr, scale) = scaled_discriminant(delta, hnm, hmn);
+                let sqrt_discr = if discr < T::zero() {
+                    NumComplex::new(T::zero(), (-discr).sqrt() * scale)
+                } else {
+                    // A real discriminant may result from rounding a nearly
+                    // repeated pair after the block has been rescaled.
+                    NumComplex::new(discr.sqrt() * scale, T::zero())
+                };
+                let rescale = |z: NumComplex<T>| match &block_scale {
+                    Some(s) => NumComplex::new(z.re * s.clone(), z.im * s.clone()),
+                    None => z,
+                };
+                out[m] = MaybeUninit::new(rescale(
                     NumComplex::new(half_tra.clone(), T::zero()) + sqrt_discr.clone(),
-                );
+                ));
                 out[m + 1] =
-                    MaybeUninit::new(NumComplex::new(half_tra, T::zero()) - sqrt_discr.clone());
+                    MaybeUninit::new(rescale(NumComplex::new(half_tra, T::zero()) - sqrt_discr));
 
                 m += 2;
             }
@@ -501,11 +503,20 @@ where
     let mut q = None;
     match compute_2x2_basis(&m.fixed_view::<2, 2>(0, 0)) {
         Some(rot) => {
-            let mut m = m.fixed_view_mut::<2, 2>(0, 0);
-            let inv_rot = rot.inverse();
-            inv_rot.rotate(&mut m);
-            rot.rotate_rows(&mut m);
-            m[(1, 0)] = T::zero();
+            let scale = tiny_2x2_scale(&m.fixed_view::<2, 2>(0, 0));
+            if let Some(s) = &scale {
+                m.unscale_mut(s.clone());
+            }
+            {
+                let mut block = m.fixed_view_mut::<2, 2>(0, 0);
+                let inv_rot = rot.inverse();
+                inv_rot.rotate(&mut block);
+                rot.rotate_rows(&mut block);
+                block[(1, 0)] = T::zero();
+            }
+            if let Some(s) = scale {
+                m.scale_mut(s);
+            }
 
             if compute_q {
                 // XXX: we have to build the matrix manually because
@@ -528,53 +539,219 @@ where
     Some((q, m))
 }
 
+// Halve before addition/subtraction only when the unscaled operation
+// overflows. The ordinary path preserves tiny, representable differences.
+fn half_sum<T: ComplexField>(a: T, b: T) -> T {
+    let sum = a.clone() + b.clone();
+    let half: T::RealField = crate::convert(0.5);
+    if sum.is_finite() {
+        sum.scale(half)
+    } else {
+        a.scale(half.clone()) + b.scale(half)
+    }
+}
+
+// Only normalize a uniformly tiny block. In particular, do not scale a
+// heterogeneous block down by its largest entry: a small off-diagonal may
+// be essential to its eigenvalues. A block is tiny when its largest
+// component is below sqrt(1 / max_value).
+fn tiny_2x2_scale<T: ComplexField, S: Storage<T, U2, U2>>(
+    m: &SquareMatrix<T, U2, S>,
+) -> Option<T::RealField> {
+    let max = T::RealField::max_value()?;
+    let low = (T::RealField::one() / max).sqrt();
+    let amax = m.iter().fold(T::RealField::zero(), |a, x| {
+        RealField::max(a, householder::component_max(x))
+    });
+    (!amax.is_zero() && amax < low).then_some(amax)
+}
+
+// Row-major entries in working coordinates, and the factor by which to
+// multiply a computed eigenvalue to return to the original coordinates.
+fn scaled_2x2_entries<T: ComplexField, S: Storage<T, U2, U2>>(
+    m: &SquareMatrix<T, U2, S>,
+) -> ([T; 4], Option<T::RealField>) {
+    let mut entries = [
+        m[(0, 0)].clone(),
+        m[(0, 1)].clone(),
+        m[(1, 0)].clone(),
+        m[(1, 1)].clone(),
+    ];
+    let scale = tiny_2x2_scale(m);
+    if let Some(s) = &scale {
+        for x in &mut entries {
+            *x = x.clone().unscale(s.clone());
+        }
+    }
+    (entries, scale)
+}
+
+// Return a discriminant and a scale such that sqrt(discriminant) * scale
+// equals sqrt(delta^2 + b*c). Keep the usual arithmetic when safe, and
+// rescale each factor separately otherwise; b and c can have very different
+// magnitudes even when their product is well within range.
+fn scaled_discriminant<T: ComplexField>(delta: T, b: T, c: T) -> (T, T::RealField) {
+    let bc = b.clone() * c.clone();
+    let dd = delta.clone() * delta.clone();
+    let discr = bc.clone() + dd.clone();
+    let floor = T::RealField::max_value()
+        .map(|max| {
+            let invmax = T::RealField::one() / max;
+            let eps = T::RealField::default_epsilon();
+            if eps.is_zero() { invmax } else { invmax / eps }
+        })
+        .unwrap_or_else(T::RealField::zero);
+    let safe_product = |p: &T, x: &T, y: &T| {
+        p.is_finite()
+            && (x.is_zero()
+                || y.is_zero()
+                || (!p.is_zero() && householder::component_max(p) >= floor))
+    };
+    if discr.is_finite() && safe_product(&bc, &b, &c) && safe_product(&dd, &delta, &delta) {
+        return (discr, T::RealField::one());
+    }
+    let bm = householder::component_max(&b);
+    let cm = householder::component_max(&c);
+    let geo = bm.clone().sqrt() * cm.clone().sqrt();
+    let scale = RealField::max(householder::component_max(&delta), geo.clone());
+    if scale.is_zero() {
+        return (T::zero(), T::RealField::one());
+    }
+    let prod = if bm.is_zero() || cm.is_zero() {
+        T::zero()
+    } else {
+        let ratio = geo / scale.clone();
+        (b.unscale(bm) * c.unscale(cm))
+            .scale(ratio.clone())
+            .scale(ratio)
+    };
+    let d = delta.unscale(scale.clone());
+    (d.clone() * d + prod, scale)
+}
+
+// Compute x*y/z without first forming a potentially unrepresentable product.
+// Try the ordinary divided-product path, then a geometric-scale fallback.
+fn divided_product<T: ComplexField>(mut x: T, mut y: T, z: &T) -> Option<T> {
+    if x.is_zero() || y.is_zero() {
+        return Some(T::zero());
+    }
+    let scale = householder::component_max(z);
+    if scale.is_zero() || !scale.is_finite() {
+        return None;
+    }
+    let zn = z.clone().unscale(scale.clone());
+    if householder::component_max(&x) < householder::component_max(&y) {
+        std::mem::swap(&mut x, &mut y);
+    }
+    let floor = T::RealField::max_value()
+        .map(|max| {
+            let invmax = T::RealField::one() / max;
+            let eps = T::RealField::default_epsilon();
+            if eps.is_zero() { invmax } else { invmax / eps }
+        })
+        .unwrap_or_else(T::RealField::zero);
+    for (a, b) in [(&x, &y), (&y, &x)] {
+        let ratio = a.clone().unscale(scale.clone()) / zn.clone();
+        let value = ratio.clone() * b.clone();
+        if ratio.is_finite()
+            && !ratio.is_zero()
+            && householder::component_max(&ratio) >= floor
+            && value.is_finite()
+        {
+            return Some(value);
+        }
+    }
+    let xm = householder::component_max(&x);
+    let ym = householder::component_max(&y);
+    let factor = (xm.clone().sqrt() * ym.clone().sqrt()) / scale.sqrt();
+    let value = ((x.unscale(xm) * y.unscale(ym)) / zn)
+        .scale(factor.clone())
+        .scale(factor);
+    value.is_finite().then_some(value)
+}
+
+// A trace-minus-root subtraction can erase a small eigenvalue. The
+// determinant divided by the larger eigenvalue avoids that cancellation
+// when the determinant itself is well resolved. This does not guarantee
+// high relative accuracy for an intrinsically ill-conditioned determinant.
+fn refine_small_root<T: ComplexField>(a: T, b: T, c: T, d: T, large: &T, small: &T) -> Option<T> {
+    let half: T::RealField = crate::convert(0.5);
+    if !large.is_finite()
+        || large.is_zero()
+        || householder::component_max(small) >= householder::component_max(large) * half
+    {
+        return None;
+    }
+    let v = divided_product(a, d, large)? - divided_product(b, c, large)?;
+    v.is_finite().then_some(v)
+}
+
 fn compute_2x2_eigvals<T: ComplexField, S: Storage<T, U2, U2>>(
     m: &SquareMatrix<T, U2, S>,
 ) -> Option<(T, T)> {
-    // Solve the 2x2 eigenvalue subproblem.
-    let h00 = m[(0, 0)].clone();
-    let h10 = m[(1, 0)].clone();
-    let h01 = m[(0, 1)].clone();
-    let h11 = m[(1, 1)].clone();
-
+    if m[(0, 1)].is_zero() || m[(1, 0)].is_zero() {
+        return Some((m[(0, 0)].clone(), m[(1, 1)].clone()));
+    }
+    // Form the half-trace and half-difference only after normalizing a
+    // tiny block; either expression could otherwise round to zero.
+    //
     // NOTE: this discriminant computation is more stable than the
     // one based on the trace and determinant: 0.25 * tra * tra - det
     // because it ensures positiveness for symmetric matrices.
-    let val = (h00.clone() - h11.clone()) * crate::convert(0.5);
-    let discr = h10 * h01 + val.clone() * val;
-
-    discr.try_sqrt().map(|sqrt_discr| {
-        let half_tra = (h00 + h11) * crate::convert(0.5);
-        (half_tra.clone() + sqrt_discr.clone(), half_tra - sqrt_discr)
+    let ([a, b, c, d], block_scale) = scaled_2x2_entries(m);
+    let delta = half_sum(a.clone(), -d.clone());
+    let (discr, scale) = scaled_discriminant(delta, b.clone(), c.clone());
+    discr.try_sqrt().map(|root| {
+        let root = root.scale(scale);
+        let h = half_sum(a.clone(), d.clone());
+        let mut plus = h.clone() + root.clone();
+        let mut minus = h - root;
+        if householder::component_max(&plus) >= householder::component_max(&minus) {
+            if let Some(v) = refine_small_root(a, b, c, d, &plus, &minus) {
+                minus = v;
+            }
+        } else if let Some(v) = refine_small_root(a, b, c, d, &minus, &plus) {
+            plus = v;
+        }
+        if let Some(s) = block_scale {
+            (plus.scale(s.clone()), minus.scale(s))
+        } else {
+            (plus, minus)
+        }
     })
 }
 
-// Computes the 2x2 transformation that upper-triangulates a 2x2 matrix with real eigenvalues.
-/// Computes the singular vectors for a 2x2 matrix.
-///
-/// Returns `None` if the matrix has complex eigenvalues, or is upper-triangular. In both case,
-/// the basis is the identity.
+// Computes the 2x2 transformation that upper-triangulates a block with
+// eigenvalues representable by T. Use lambda-d in shifted coordinates to
+// avoid subtracting two nearly equal large diagonal terms.
 fn compute_2x2_basis<T: ComplexField, S: Storage<T, U2, U2>>(
     m: &SquareMatrix<T, U2, S>,
 ) -> Option<GivensRotation<T>> {
-    let h10 = m[(1, 0)].clone();
-
-    if h10.is_zero() {
+    if m[(1, 0)].is_zero() {
         return None;
     }
-
-    let (eigval1, eigval2) = compute_2x2_eigvals(m)?;
-    let x1 = eigval1 - m[(1, 1)].clone();
-    let x2 = eigval2 - m[(1, 1)].clone();
-
-    // NOTE: Choose the one that yields a larger x component.
-    // This is necessary for numerical stability of the normalization of the complex
-    // number.
-    if x1.clone().norm1() > x2.clone().norm1() {
-        Some(GivensRotation::new(x1, h10).0)
+    let ([a, b, c, d], _) = scaled_2x2_entries(m);
+    let delta = half_sum(a, -d);
+    let (discr, scale) = scaled_discriminant(delta.clone(), b, c.clone());
+    let root = discr.try_sqrt()?.scale(scale);
+    let scale = RealField::max(
+        RealField::max(
+            householder::component_max(&delta),
+            householder::component_max(&root),
+        ),
+        householder::component_max(&c),
+    );
+    let delta = delta.unscale(scale.clone());
+    let root = root.unscale(scale.clone());
+    let c = c.unscale(scale);
+    let x1 = delta.clone() + root.clone();
+    let x2 = delta - root;
+    let x = if x1.clone().norm1() > x2.clone().norm1() {
+        x1
     } else {
-        Some(GivensRotation::new(x2, h10).0)
-    }
+        x2
+    };
+    Some(GivensRotation::new(x, c).0)
 }
 
 impl<T: ComplexField, D: Dim, S: Storage<T, D, D>> SquareMatrix<T, D, S>

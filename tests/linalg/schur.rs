@@ -1,4 +1,4 @@
-use na::{Complex, DMatrix, Matrix3, Matrix4, Schur};
+use na::{Complex, DMatrix, Matrix2, Matrix3, Matrix4, Schur};
 
 #[test]
 #[rustfmt::skip]
@@ -371,4 +371,206 @@ fn schur_small_subdiagonal_coupling_is_not_deflated() {
                 .any(|z| (z.re - expected).abs() < 1e-13 && z.im.abs() < 1e-13)
         );
     }
+}
+
+#[test]
+fn schur_2x2_discriminants_across_exponent_range() {
+    for exponent in [-900, -700, 700, 900] {
+        let s = 2.0_f64.powi(exponent);
+        let a = Matrix2::new(0.0, s, s, 0.0);
+        let values = a.eigenvalues().unwrap();
+        for sign in [-1.0, 1.0] {
+            assert!(values.iter().any(|x| (x / s - sign).abs() < 1e-12));
+        }
+        let a = Matrix2::new(0.0, s, -s, 0.0);
+        let values = a.complex_eigenvalues();
+        for sign in [-1.0, 1.0] {
+            assert!(
+                values
+                    .iter()
+                    .any(|z| (z.re / s).abs() < 1e-12 && (z.im / s - sign).abs() < 1e-12)
+            );
+        }
+    }
+    for exponent in [-120, -90, 90, 120] {
+        let s = 2.0_f32.powi(exponent);
+        let a = Matrix2::new(0.0, s, s, 0.0);
+        let values = a.eigenvalues().unwrap();
+        for sign in [-1.0, 1.0] {
+            assert!(values.iter().any(|x| (x / s - sign).abs() < 2e-5));
+        }
+        let a = Matrix2::new(0.0, s, -s, 0.0);
+        let values = a.complex_eigenvalues();
+        for sign in [-1.0, 1.0] {
+            assert!(
+                values
+                    .iter()
+                    .any(|z| (z.re / s).abs() < 2e-5 && (z.im / s - sign).abs() < 2e-5)
+            );
+        }
+    }
+}
+
+#[test]
+fn schur_deeply_scaled_cycle_has_all_roots() {
+    let s = 2.0_f32.powi(-120);
+    let a = Matrix4::new(
+        0.0, 0.0, s, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    );
+    let schur = Schur::try_new(a, f32::EPSILON, 500).unwrap();
+    let values = schur.complex_eigenvalues();
+    for (re, im) in [
+        (1.0, 0.0),
+        (s, 0.0),
+        (-s / 2.0, s * 3.0_f32.sqrt() / 2.0),
+        (-s / 2.0, -s * 3.0_f32.sqrt() / 2.0),
+    ] {
+        let scale = if re == 1.0 { 1.0 } else { s };
+        assert!(
+            values
+                .iter()
+                .any(|z| ((z.re - re) / scale).hypot((z.im - im) / scale) < 2e-5)
+        );
+    }
+    let (q, t) = schur.unpack();
+    let r = a - q * t * q.transpose();
+    assert!((r.fixed_view::<3, 3>(0, 0) / s).norm() < 2e-5);
+}
+
+// det = s^2 and the large root differs negligibly from one, so computing
+// the small root as trace minus the large root erases it.
+#[test]
+fn schur_2x2_trace_minus_root_does_not_erase_small_eigenvalue() {
+    for exponent in [-30, -100, -300, -500] {
+        let s = 2.0_f64.powi(exponent);
+        let d = 2.0 * s * s;
+        let a = Matrix2::new(1.0, s, s, d);
+        let values = a.eigenvalues().unwrap();
+        assert!(values.iter().any(|x| (x / (s * s) - 1.0).abs() < 1e-12));
+        let a = Matrix2::new(
+            Complex::new(1.0, 0.0),
+            Complex::new(0.0, s),
+            Complex::new(0.0, -s),
+            Complex::new(d, 0.0),
+        );
+        let values = a.eigenvalues().unwrap();
+        assert!(
+            values
+                .iter()
+                .any(|z| (z.re / (s * s) - 1.0).abs() < 1e-12 && (z.im / (s * s)).abs() < 1e-12)
+        );
+    }
+    for exponent in [-20, -30, -50] {
+        let s = 2.0_f32.powi(exponent);
+        let a = Matrix2::new(1.0, s, s, 2.0 * s * s);
+        let values = a.eigenvalues().unwrap();
+        assert!(values.iter().any(|x| (x / (s * s) - 1.0).abs() < 2e-5));
+    }
+}
+
+// The spectrum of [[s, 2s], [s, 0]] is exactly {2s, -s}. For tiny s the
+// half trace and half difference must be formed after normalizing the
+// block, or they round to zero.
+macro_rules! tiny_2x2_cases {
+    ($r:ty, $($s:expr),+ $(,)?) => {{
+        for s in [$($s),+] {
+            let tol = 16.0 * <$r>::EPSILON;
+            let a = Matrix2::<$r>::new(s, 2.0 * s, s, 0.0);
+            let eig = a.eigenvalues().unwrap();
+            assert!(eig.iter().any(|&x| x == 2.0 * s));
+            assert!(eig.iter().any(|&x| x == -s));
+            let check = |eig: na::Vector2<Complex<$r>>| {
+                for expected in [2.0 * s, -s] {
+                    assert!(
+                        eig.iter().any(|z| z.re.is_finite()
+                            && z.im == 0.0
+                            && ((z.re - expected) / s).abs() <= tol),
+                        "s={s:e}, expected={expected:e}, spectrum={eig:?}"
+                    );
+                }
+            };
+            check(a.complex_eigenvalues());
+            let schur = Schur::try_new(a, <$r>::EPSILON, 100).unwrap();
+            check(schur.complex_eigenvalues());
+            let (q, t) = schur.unpack();
+            assert!(q.iter().chain(t.iter()).all(|x| x.is_finite()));
+            assert_eq!(t[(1, 0)], 0.0);
+
+            // The complex counterpart has the same spectrum multiplied by i.
+            // The imaginary part is exact; the complex square root may leave
+            // a roundoff-sized real part.
+            let a = a.map(|x| Complex::new(0.0, x));
+            let eig = a.eigenvalues().unwrap();
+            for expected in [2.0 * s, -s] {
+                assert!(
+                    eig.iter().any(|z| (z.re / s).abs() <= tol && z.im == expected),
+                    "s={s:e}, expected={expected:e}i, spectrum={eig:?}"
+                );
+            }
+            let schur = Schur::try_new(a, <$r>::EPSILON, 100).unwrap();
+            let eig = schur.eigenvalues().unwrap();
+            for expected in [2.0 * s, -s] {
+                assert!(eig.iter().any(|z| z.re.is_finite()
+                    && z.im.is_finite()
+                    && (z.re / s).abs() <= tol
+                    && ((z.im - expected) / s).abs() <= tol));
+            }
+            let (q, t) = schur.unpack();
+            assert!(q.iter().chain(t.iter()).all(|z| z.re.is_finite() && z.im.is_finite()));
+            assert_eq!(t[(1, 0)], Complex::new(0.0, 0.0));
+        }
+    }};
+}
+
+#[test]
+fn schur_tiny_2x2_preserves_representable_roots() {
+    tiny_2x2_cases!(
+        f32,
+        f32::from_bits(1),
+        f32::from_bits(2),
+        f32::from_bits(3),
+        f32::from_bits(7),
+        f32::MIN_POSITIVE,
+        2.0_f32.powi(-100)
+    );
+    tiny_2x2_cases!(
+        f64,
+        f64::from_bits(1),
+        f64::from_bits(2),
+        f64::from_bits(3),
+        f64::from_bits(7),
+        f64::MIN_POSITIVE,
+        2.0_f64.powi(-800)
+    );
+}
+
+// [[3s, -3s], [3s, 0]] has roots 3s (1 +/- i sqrt(3)) / 2. For s the
+// smallest subnormal, the components round to 2s and +/-3s. This also
+// exercises extraction from a retained real 2x2 block.
+#[test]
+fn schur_tiny_real_2x2_block_extracts_complex_roots() {
+    macro_rules! check {
+        ($r:ty) => {{
+            let s = <$r>::from_bits(1);
+            let a = Matrix2::<$r>::new(3.0 * s, -3.0 * s, 3.0 * s, 0.0);
+            let check = |values: na::Vector2<Complex<$r>>| {
+                for sign in [-1.0, 1.0] {
+                    assert!(
+                        values
+                            .iter()
+                            .any(|z| z.re == 2.0 * s && z.im == sign * 3.0 * s),
+                        "spectrum={values:?}"
+                    );
+                }
+            };
+            check(a.complex_eigenvalues());
+            check(
+                Schur::try_new(a, <$r>::EPSILON, 100)
+                    .unwrap()
+                    .complex_eigenvalues(),
+            );
+        }};
+    }
+    check!(f32);
+    check!(f64);
 }
