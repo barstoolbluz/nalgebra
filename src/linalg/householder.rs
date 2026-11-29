@@ -4,10 +4,17 @@ use crate::allocator::Allocator;
 use crate::base::{DefaultAllocator, OMatrix, OVector, Unit, Vector};
 use crate::dimension::Dim;
 use crate::storage::StorageMut;
-use num::Zero;
-use simba::scalar::ComplexField;
+use approx::AbsDiffEq;
+use num::{One, Zero};
+use simba::scalar::{ComplexField, RealField};
 
 use crate::geometry::Reflection;
+
+// Scale using real components, not a squared complex modulus.
+#[inline]
+pub(crate) fn component_max<T: ComplexField>(x: &T) -> T::RealField {
+    RealField::max(x.clone().real().abs(), x.clone().imaginary().abs())
+}
 
 /// Replaces `column` by the axis of the householder reflection that transforms `column` into
 /// `(+/-|column|, 0, ..., 0)`.
@@ -19,37 +26,51 @@ use crate::geometry::Reflection;
 pub fn reflection_axis_mut<T: ComplexField, D: Dim, S: StorageMut<T, D>>(
     column: &mut Vector<T, D, S>,
 ) -> (T, bool) {
-    let reflection_sq_norm = column.norm_squared();
-    let reflection_norm = reflection_sq_norm.clone().sqrt();
-
-    let factor;
-    let signed_norm;
-
-    unsafe {
-        let (modulus, sign) = column.vget_unchecked(0).clone().to_exp();
-        signed_norm = sign.scale(reflection_norm.clone());
-        factor = (reflection_sq_norm + modulus * reflection_norm) * crate::convert(2.0);
-        *column.vget_unchecked_mut(0) += signed_norm.clone();
-    };
-
-    if !factor.is_zero() {
-        column.unscale_mut(factor.sqrt());
-
-        // Normalize again, making sure the vector is unit-sized.
-        // If `factor` had a very small value, the first normalization
-        // (dividing by `factor.sqrt()`) might end up with a slightly
-        // non-unit vector (especially when using 32-bits float).
-        // Decompositions strongly rely on that unit-vector property,
-        // so we run a second normalization (that is much more numerically
-        // stable since the norm is close to 1) to ensure it has a unit
-        // size.
-        let _ = column.normalize_mut();
-
-        (-signed_norm, true)
-    } else {
-        // TODO: not sure why we don't have a - sign here.
-        (signed_norm, false)
+    let mut scale = T::RealField::one();
+    let mut reflection_sq_norm = column.norm_squared();
+    // Most reflections are comfortably within the normal exponent range.
+    // Keep the original one-pass norm calculation for those cases.
+    let safe = T::RealField::max_value().is_some_and(|max| {
+        let eps = T::RealField::default_epsilon();
+        let invmax = T::RealField::one() / max.clone();
+        let floor = if eps.is_zero() { invmax } else { invmax / eps };
+        let eight: T::RealField = crate::convert(8.0);
+        reflection_sq_norm.is_finite()
+            && !reflection_sq_norm.is_zero()
+            && reflection_sq_norm >= floor
+            && reflection_sq_norm <= max / eight
+    });
+    if !safe {
+        scale = column.iter().fold(T::RealField::zero(), |a, x| {
+            RealField::max(a, component_max(x))
+        });
+        if scale.is_zero() {
+            return (T::zero(), false);
+        }
+        // Work on a unit-scale vector when the original squared norm or
+        // subsequent normalization could underflow or overflow.
+        column.unscale_mut(scale.clone());
+        reflection_sq_norm = column.norm_squared();
     }
+    let reflection_norm = reflection_sq_norm.clone().sqrt();
+    let (modulus, sign) = column[0].clone().to_exp();
+    let signed_norm = sign.scale(reflection_norm.clone());
+    let factor = (reflection_sq_norm + modulus * reflection_norm) * crate::convert(2.0);
+    column[0] += signed_norm.clone();
+    column.unscale_mut(factor.sqrt());
+
+    // Normalize again, making sure the vector is unit-sized.
+    // If `factor` had a very small value, the first normalization
+    // (dividing by `factor.sqrt()`) might end up with a slightly
+    // non-unit vector (especially when using 32-bits float).
+    // Decompositions strongly rely on that unit-vector property,
+    // so we run a second normalization (that is much more numerically
+    // stable since the norm is close to 1) to ensure it has a unit
+    // size.
+    let _ = column.normalize_mut();
+    // Only the reflection direction is scaled. The returned leading entry
+    // must have its original magnitude for Hessenberg and bulge chasing.
+    (-signed_norm.scale(scale), true)
 }
 
 /// Uses an householder reflection to zero out the `icol`-th column, starting with the `shift + 1`-th

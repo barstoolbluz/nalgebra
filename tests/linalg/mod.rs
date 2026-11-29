@@ -7,6 +7,7 @@ mod eigen;
 mod exp;
 mod full_piv_lu;
 mod hessenberg;
+mod householder;
 mod inverse;
 mod lblt;
 mod lu;
