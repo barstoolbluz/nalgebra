@@ -141,3 +141,129 @@ fn schur_zero() {
     assert!(q == Matrix3::<f64>::identity());
     assert!(t == Matrix3::<f64>::zeros())
 }
+
+// Stronger check of the fixture from #611: all roots, reconstruction and
+// orthogonality, with a bounded iteration count.
+#[test]
+#[rustfmt::skip]
+fn schur_issue_611_all_roots() {
+    let a = Matrix4::<f64>::new(
+        0.0, 0.0, 0.0, -0.8286,
+        1.0, 0.0, 0.0,  0.0,
+        0.0, 1.0, 0.0,  1.7094,
+        0.0, 0.0, 1.0,  0.0,
+    );
+    // Characteristic polynomial x^4 - 1.7094 x^2 + 0.8286.
+    let u = ((0.8286_f64.sqrt() + 1.7094 / 2.0) / 2.0).sqrt();
+    let v = ((0.8286_f64.sqrt() - 1.7094 / 2.0) / 2.0).sqrt();
+    let expected = [(u, v), (u, -v), (-u, v), (-u, -v)];
+    let s = Schur::try_new(a, f64::EPSILON, 300).expect("issue #611 did not converge");
+    let values = s.complex_eigenvalues();
+    let mut used = [false; 4];
+    for z in values.iter() {
+        let i = expected
+            .iter()
+            .enumerate()
+            .position(|(i, &(re, im))| !used[i] && (z.re - re).hypot(z.im - im) < 1e-12)
+            .expect("unexpected eigenvalue");
+        used[i] = true;
+    }
+    assert!(used.into_iter().all(|b| b));
+    let (q, t) = s.unpack();
+    assert!((a - q * t * q.transpose()).norm() / a.norm() < 1e-12);
+    assert!((q.transpose() * q - Matrix4::identity()).norm() < 1e-12);
+}
+
+// Balanced 7x7 colleague matrix (Chebyshev-basis companion matrix) from a
+// polynomial root-finding problem, as exact binary64 words. The reference
+// values come from its rational characteristic polynomial, evaluated at
+// 90 digits.
+#[test]
+#[rustfmt::skip]
+fn schur_colleague_matrix_converges() {
+    let bits: [u64; 49] = [
+        0xbfb0095f36f9984e, 0x4000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+        0x3fcf57790344bfd3, 0x0000000000000000, 0x3ff0000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+        0xbf865a08c31ed97b, 0x3fd0000000000000, 0x0000000000000000, 0x3fe0000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+        0x3fc86ff40d2d28f9, 0x0000000000000000, 0x3fe0000000000000, 0x0000000000000000, 0x3fe0000000000000, 0x0000000000000000, 0x0000000000000000,
+        0xbf8dd4ef2c962521, 0x0000000000000000, 0x0000000000000000, 0x3fe0000000000000, 0x0000000000000000, 0x3ff0000000000000, 0x0000000000000000,
+        0xbfedf25fdbd4a2b9, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3fd0000000000000, 0x0000000000000000, 0x3fe0000000000000,
+        0xbf9063cf4a0301a9, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x3fe0000000000000, 0x0000000000000000,
+    ];
+    let expected: [(f64, f64); 7] = [
+        (-0.0056289910265936377, 0.0),
+        (-1.0608574286151042, -0.24988555931252318),
+        (-1.0608574286151042, 0.24988555931252318),
+        (1.0398460233063205, -0.26287174740897729),
+        (1.0398460233063205, 0.26287174740897729),
+        (-0.007495601349257407, 0.57753781800171122),
+        (-0.007495601349257407, -0.57753781800171122),
+    ];
+    let matrix = DMatrix::from_row_slice(7, 7, &bits.map(f64::from_bits));
+    let schur = Schur::try_new(matrix.clone(), f64::EPSILON, 300)
+        .expect("Schur QR stagnated on a well-conditioned colleague matrix");
+
+    let values = schur.complex_eigenvalues();
+    assert_eq!(values.len(), expected.len());
+    let mut used = [false; 7];
+    for value in values.iter() {
+        let matches: Vec<_> = expected
+            .iter()
+            .enumerate()
+            .filter(|(i, (re, im))| !used[*i] && (value.re - re).hypot(value.im - im) < 1e-12)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(matches.len(), 1, "unexpected eigenvalue {value:?}");
+        used[matches[0]] = true;
+    }
+    assert!(used.into_iter().all(|b| b));
+
+    let (q, t) = schur.unpack();
+    let relative_residual = (&matrix - &q * &t * q.transpose()).norm() / matrix.norm();
+    let orthogonality = (q.transpose() * &q - DMatrix::identity(7, 7)).norm();
+    assert!(relative_residual < 1e-12, "Schur residual {relative_residual}");
+    assert!(orthogonality < 1e-12, "Schur orthogonality {orthogonality}");
+    for i in 1usize..7 {
+        for j in 0..i.saturating_sub(1) {
+            assert!(t[(i, j)].abs() < 1e-12);
+        }
+    }
+}
+
+// Normal, scaled three-cycle plus an isolated unit eigenvalue. The unit
+// eigenvalue prevents whole-matrix scaling from hiding the small block.
+#[test]
+fn schur_scaled_cycle_f32() {
+    for exponent in [-32, -36, -40, -41, -42] {
+        let s = 2.0_f32.powi(exponent);
+        let a = Matrix4::new(
+            0.0, 0.0, s, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        );
+        let schur =
+            Schur::try_new(a, f32::EPSILON, 500).expect("scaled normal cycle did not converge");
+        let values = schur.complex_eigenvalues();
+        let half = s * 0.5;
+        let imag = half * 3.0_f32.sqrt();
+        let expected = [(1.0, 0.0), (s, 0.0), (-half, imag), (-half, -imag)];
+        let mut used = [false; 4];
+        for z in values.iter() {
+            let i = expected
+                .iter()
+                .enumerate()
+                .position(|(i, &(re, im))| {
+                    // Scale the error by the magnitude of the particular root,
+                    // not by the largest eigenvalue of the entire matrix.
+                    let tolerance = if i == 0 { 1e-5 } else { 5e-4 * s };
+                    !used[i] && (z.re - re).hypot(z.im - im) <= tolerance
+                })
+                .expect("scaled cycle eigenvalue mismatch");
+            used[i] = true;
+        }
+        assert!(used.into_iter().all(|b| b));
+        let (q, t) = schur.unpack();
+        assert!((q.transpose() * q - Matrix4::identity()).norm() < 1e-4);
+        // Block-local reconstruction detects losing the small block entirely.
+        let residual = a - q * t * q.transpose();
+        assert!(residual.fixed_view::<3, 3>(0, 0).norm() < 5e-4 * s);
+    }
+}

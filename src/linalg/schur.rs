@@ -148,6 +148,8 @@ where
         let (mut start, mut end) = Self::delimit_subproblem(&mut t, eps.clone(), dim.value() - 1);
 
         while end != start {
+            let prev_start = start;
+            let prev_end = end;
             let subdim = end - start + 1;
 
             if subdim > 2 {
@@ -160,37 +162,56 @@ where
                 let h22 = t[(start + 1, start + 1)].clone();
                 let h32 = t[(start + 2, start + 1)].clone();
 
-                let (hnn, hmm, hnm, hmn) = if kdefl != 0 && kdefl % kexsh == 0 {
-                    let s = t[(start + 1, start)].clone().norm1()
-                        + t[(start + 2, start + 1)].clone().norm1();
-                    let h = t[(start, start)].clone()
-                        + T::from_real(exceptional_shift_a.clone() * s.clone());
+                // Express the shift block relative to the leading diagonal entry.
+                // This avoids cancellation in H^2 - trace(S) H + det(S) I.
+                let (dnn, dmm, hnm, hmn) = if kdefl != 0 && kdefl % kexsh == 0 {
+                    let s = h21.clone().norm1() + h32.clone().norm1();
+                    let delta = T::from_real(exceptional_shift_a.clone() * s.clone());
                     // When the implicit QR step stalls, replace the trailing 2x2 Wilkinson shift
                     // with the exceptional-shift coefficients from Wilkinson & Reinsch. This
                     // perturbs the bulge start enough to escape the non-convergent cycle.
+                    // The shift is centered at h11 + delta; keep delta directly instead of
+                    // adding and subtracting h11.
                     (
-                        h.clone(),
-                        h,
+                        delta.clone(),
+                        delta,
                         T::from_real(exceptional_shift_b.clone() * s.clone()),
                         T::from_real(s),
                     )
                 } else {
                     (
-                        t[(n, n)].clone(),
-                        t[(m, m)].clone(),
+                        t[(n, n)].clone() - h11.clone(),
+                        t[(m, m)].clone() - h11.clone(),
                         t[(n, m)].clone(),
                         t[(m, n)].clone(),
                     )
                 };
 
-                let tra = hnn.clone() + hmm.clone();
-                let det = hnn * hmm - hnm * hmn;
-
-                let mut axis = Vector3::new(
-                    h11.clone() * h11.clone() + h12 * h21.clone() - tra.clone() * h11.clone() + det,
-                    h21.clone() * (h11 + h22 - tra),
-                    h21 * h32,
+                // Only the direction of the first column of the shift
+                // polynomial matters. Scale one factor of every product
+                // before multiplying, then normalize the resulting direction
+                // before reflection_axis_mut squares its norm. In particular,
+                // an isolated small block in an f32 matrix may otherwise
+                // produce a zero squared norm even with nonzero entries.
+                let scale = RealField::max(
+                    RealField::max(dnn.clone().norm1(), h21.clone().norm1()),
+                    hnm.clone().norm1(),
                 );
+                let mut axis = if scale.is_zero() {
+                    Vector3::zeros()
+                } else {
+                    let h21 = h21.unscale(scale.clone());
+                    Vector3::new(
+                        dnn.clone().unscale(scale.clone()) * dmm.clone() + h12 * h21.clone()
+                            - hnm.unscale(scale) * hmn,
+                        h21.clone() * (h22 - h11 - dnn - dmm),
+                        h21 * h32,
+                    )
+                };
+                let axis_scale = axis.camax();
+                if !axis_scale.is_zero() {
+                    axis.unscale_mut(axis_scale);
+                }
 
                 for k in start..n - 1 {
                     let (norm, not_zero) = householder::reflection_axis_mut(&mut axis);
@@ -284,13 +305,11 @@ where
                 }
             }
 
-            let prev_start = start;
-            let prev_end = end;
             let sub = Self::delimit_subproblem(&mut t, eps.clone(), end);
 
             start = sub.0;
             end = sub.1;
-            if end < prev_end || start > prev_start {
+            if end != prev_end || start != prev_start {
                 // A split or deflation changed the active window, so restart the stall counter.
                 kdefl = 0;
             } else {
