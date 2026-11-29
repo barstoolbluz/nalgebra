@@ -1,4 +1,4 @@
-use na::{DMatrix, Matrix3, Matrix4, Schur};
+use na::{Complex, DMatrix, Matrix3, Matrix4, Schur};
 
 #[test]
 #[rustfmt::skip]
@@ -265,5 +265,110 @@ fn schur_scaled_cycle_f32() {
         // Block-local reconstruction detects losing the small block entirely.
         let residual = a - q * t * q.transpose();
         assert!(residual.fixed_view::<3, 3>(0, 0).norm() < 5e-4 * s);
+    }
+}
+
+#[test]
+fn schur_scaled_cycle_complex32() {
+    let s = 2.0_f32.powi(-41);
+    // Genuine complex matrix: multiply the three-cycle by i. Its three
+    // small eigenvalues are i times the three real-cycle eigenvalues.
+    let z = Complex::new(0.0_f32, 0.0);
+    let v = Complex::new(0.0, s);
+    let a = Matrix4::new(
+        z,
+        z,
+        v,
+        z,
+        v,
+        z,
+        z,
+        z,
+        z,
+        v,
+        z,
+        z,
+        z,
+        z,
+        z,
+        Complex::new(1.0, 0.0),
+    );
+    let schur = Schur::try_new(a, f32::EPSILON, 500).expect("complex cycle did not converge");
+    let values = schur
+        .eigenvalues()
+        .expect("complex Schur must be triangular");
+    let expected = [
+        Complex::new(1.0, 0.0),
+        Complex::new(0.0, s),
+        Complex::new(-s * 0.5 * 3.0_f32.sqrt(), -s * 0.5),
+        Complex::new(s * 0.5 * 3.0_f32.sqrt(), -s * 0.5),
+    ];
+    let mut used = [false; 4];
+    for actual in values.iter() {
+        let i = expected
+            .iter()
+            .enumerate()
+            .position(|(i, expected)| {
+                let tolerance = if i == 0 { 1e-5 } else { 5e-4 * s };
+                !used[i] && (*actual - *expected).norm() <= tolerance
+            })
+            .expect("complex scaled-cycle eigenvalue mismatch");
+        used[i] = true;
+    }
+    assert!(used.into_iter().all(|b| b));
+    let (q, t) = schur.unpack();
+    assert!((q.adjoint() * q - Matrix4::identity()).norm() < 1e-4);
+    let residual = a - q * t * q.adjoint();
+    assert!(residual.fixed_view::<3, 3>(0, 0).norm() < 5e-4 * s);
+}
+
+// A normal three-cycle scaled by 2^-150 next to a unit eigenvalue. A
+// global eps^2 deflation threshold would erase the small block.
+#[test]
+fn schur_local_small_normal_block_is_not_erased() {
+    let s = 2.0_f64.powi(-150);
+    let a = Matrix4::new(
+        0.0, 0.0, s, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    );
+    let schur = Schur::try_new(a, f64::EPSILON, 500).expect("small cycle did not converge");
+    let values = schur.complex_eigenvalues();
+    let expected = [
+        (1.0, 0.0),
+        (s, 0.0),
+        (-s / 2.0, s * 3.0_f64.sqrt() / 2.0),
+        (-s / 2.0, -s * 3.0_f64.sqrt() / 2.0),
+    ];
+    let mut used = [false; 4];
+    for z in values.iter() {
+        let i = expected
+            .iter()
+            .enumerate()
+            .position(|(i, &(re, im))| {
+                let scale = if i == 0 { 1.0 } else { s };
+                !used[i] && ((z.re - re) / scale).hypot((z.im - im) / scale) < 1e-12
+            })
+            .expect("local block root lost");
+        used[i] = true;
+    }
+    let (q, t) = schur.unpack();
+    let r = a - q * t * q.transpose();
+    assert!((r.fixed_view::<3, 3>(0, 0) / s).norm() < 1e-12);
+}
+
+// A subdiagonal entry of 2^-60 next to a repeated diagonal moves the
+// eigenvalues by 2^-30. It must not be deflated.
+#[test]
+fn schur_small_subdiagonal_coupling_is_not_deflated() {
+    let s = 2.0_f64.powi(-60);
+    let a = Matrix3::new(1.0, 1.0, 0.0, s, 1.0, 0.0, 0.0, 0.0, 3.0);
+    let schur = Schur::try_new(a, f64::EPSILON, 500).unwrap();
+    let values = schur.complex_eigenvalues();
+    let d = s.sqrt();
+    for expected in [1.0 - d, 1.0 + d, 3.0] {
+        assert!(
+            values
+                .iter()
+                .any(|z| (z.re - expected).abs() < 1e-13 && z.im.abs() < 1e-13)
+        );
     }
 }

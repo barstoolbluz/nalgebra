@@ -398,58 +398,63 @@ where
         }
     }
 
+    // Local, conservative form of the Ahues--Tisseur product test. The
+    // tolerance controls a relative perturbation, not an absolute eps^2
+    // threshold on the globally scaled matrix. Compare geometric means to
+    // avoid squaring tiny values (or multiplying large ones).
+    fn can_deflate(t: &OMatrix<T, D, D>, eps: &T::RealField, j: usize, end: usize) -> bool {
+        let sub = t[(j, j - 1)].clone().modulus();
+        if sub.is_zero() {
+            return true;
+        }
+        let a = t[(j - 1, j - 1)].clone();
+        let d = t[(j, j)].clone();
+        let mut u = a.clone().modulus();
+        let mut v = d.clone().modulus();
+        if u.is_zero() && v.is_zero() {
+            if j >= 2 {
+                u = t[(j - 1, j - 2)].clone().modulus();
+            }
+            if j < end {
+                v = t[(j + 1, j)].clone().modulus();
+            }
+        }
+        let local = RealField::max(u.clone(), v.clone());
+        if local.is_zero()
+            || sub > local
+            || sub.clone() / local.clone() > eps.clone() * (u / local.clone() + v / local)
+        {
+            return false;
+        }
+        let superdiag = t[(j - 1, j)].clone().modulus();
+        let diff = (a - d.clone()).modulus();
+        let lhs = sub.sqrt() * superdiag.sqrt();
+        let rhs = eps.clone().sqrt() * (d.modulus().sqrt() * diff.sqrt());
+        lhs <= rhs
+    }
+
     fn delimit_subproblem(t: &mut OMatrix<T, D, D>, eps: T::RealField, end: usize) -> (usize, usize)
     where
         D: DimSub<U1>,
         DefaultAllocator: Allocator<DimDiff<D, U1>>,
     {
         let mut n = end;
-        // Equivalent to SMLNUM in LAPACK DLAHQR. Since SMLNUM depends on the machine
-        // precision, we use eps^2 here as best approximation.
-        // This is justified because the relative threshold use eps * ( t[n,n] + t[m,m] )
-        let absolute_threshold = eps.clone() * eps.clone();
-
-        while n > 0 {
-            let m = n - 1;
-            let off_diag_norm = t[(n, m)].clone().norm1();
-
-            if off_diag_norm <= absolute_threshold
-                || off_diag_norm
-                    <= eps.clone() * (t[(n, n)].clone().norm1() + t[(m, m)].clone().norm1())
-            {
-                t[(n, m)] = T::zero();
-            } else {
-                break;
-            }
-
+        while n > 0 && Self::can_deflate(t, &eps, n, end) {
+            t[(n, n - 1)] = T::zero();
             n -= 1;
         }
-
         if n == 0 {
             return (0, 0);
         }
-
-        let mut new_start = n - 1;
-        while new_start > 0 {
-            let m = new_start - 1;
-
-            let off_diag = t[(new_start, m)].clone();
-            let off_diag_norm = off_diag.clone().norm1();
-
-            if off_diag.is_zero()
-                || off_diag_norm <= absolute_threshold
-                || off_diag_norm
-                    <= eps.clone()
-                        * (t[(new_start, new_start)].clone().norm1() + t[(m, m)].clone().norm1())
-            {
-                t[(new_start, m)] = T::zero();
+        let mut start = n - 1;
+        while start > 0 {
+            if Self::can_deflate(t, &eps, start, n) {
+                t[(start, start - 1)] = T::zero();
                 break;
             }
-
-            new_start -= 1;
+            start -= 1;
         }
-
-        (new_start, n)
+        (start, n)
     }
 
     /// Retrieves the unitary matrix `Q` and the upper-quasitriangular matrix `T` such that the
