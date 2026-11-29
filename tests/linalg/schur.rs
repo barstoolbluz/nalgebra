@@ -574,3 +574,67 @@ fn schur_tiny_real_2x2_block_extracts_complex_roots() {
     check!(f32);
     check!(f64);
 }
+
+// Dividing the whole matrix by its largest entry would push the small
+// block below the underflow threshold.
+#[test]
+fn schur_mixed_exponent_range_retains_small_isolated_eigenvalues() {
+    for exponent in [800, 1000] {
+        let s = 2.0_f64.powi(-exponent);
+        let big = 2.0_f64.powi(exponent);
+        let a = Matrix4::new(
+            0.0, 0.0, s, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, 0.0, big,
+        );
+        let schur = Schur::try_new(a, f64::EPSILON, 500).unwrap();
+        let eig = schur.complex_eigenvalues();
+        for (re, im, scale) in [
+            (big, 0.0, big),
+            (s, 0.0, s),
+            (-s / 2.0, s * 3.0_f64.sqrt() / 2.0, s),
+            (-s / 2.0, -s * 3.0_f64.sqrt() / 2.0, s),
+        ] {
+            assert!(
+                eig.iter()
+                    .any(|z| ((z.re - re) / scale).hypot((z.im - im) / scale) < 1e-12)
+            );
+        }
+        let (q, t) = schur.unpack();
+        let r = a - q * t * q.transpose();
+        assert!((r.fixed_view::<3, 3>(0, 0) / s).norm() < 1e-12);
+    }
+}
+
+// [[a, a], [a, a]] with a = 0.75 * MAX has the eigenvalue 2a, which
+// overflows. Schur must return None instead of non-finite factors.
+#[test]
+fn schur_2x2_rejects_unrepresentable_factors() {
+    macro_rules! check {
+        ($r:ty) => {{
+            let a = 0.75 * <$r>::MAX;
+            let m = Matrix2::<$r>::new(a, a, a, a);
+            assert!(Schur::try_new(m, <$r>::EPSILON, 100).is_none());
+            assert!(Schur::try_new(m.map(|x| Complex::new(x, 0.0)), <$r>::EPSILON, 100).is_none());
+            // A representable rank-one case still takes the ordinary 2x2 path.
+            let m = Matrix2::<$r>::new(3.0, 3.0, 3.0, 3.0);
+            let s = Schur::try_new(m, <$r>::EPSILON, 100).unwrap();
+            let eig = s.complex_eigenvalues();
+            for expected in [0.0, 6.0] {
+                assert!(
+                    eig.iter()
+                        .any(|z| (z.re - expected).abs() <= 32.0 * <$r>::EPSILON && z.im == 0.0)
+                );
+            }
+            let (q, t) = s.unpack();
+            assert!(q.iter().chain(t.iter()).all(|x| x.is_finite()));
+            let s = Schur::try_new(m.map(|x| Complex::new(x, 0.0)), <$r>::EPSILON, 100).unwrap();
+            let (q, t) = s.unpack();
+            assert!(
+                q.iter()
+                    .chain(t.iter())
+                    .all(|z| z.re.is_finite() && z.im.is_finite())
+            );
+        }};
+    }
+    check!(f32);
+    check!(f64);
+}

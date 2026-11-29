@@ -94,6 +94,10 @@ where
 
         let dim = m.shape_generic().0;
 
+        if m.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+
         // Specialization would make this easier.
         if dim.value() == 0 {
             let vecs = Some(OMatrix::from_element_generic(dim, dim, T::zero()));
@@ -110,12 +114,36 @@ where
             return decompose_2x2(m, compute_q);
         }
 
-        let amax_m = m.camax();
-        // if amax_m == 0 (i.e. the matrix is the zero matrix),
-        // then the unscale_mut call will turn the entire matrix into NaNs
-        // see https://github.com/dimforge/nalgebra/issues/1291
-        if !amax_m.is_zero() {
-            m.unscale_mut(amax_m.clone());
+        // Normalize only when required to leave headroom for the reduction
+        // or when the entire matrix is tiny. Dividing every matrix by its
+        // largest entry can erase isolated, representable small blocks.
+        // A zero matrix is never scaled (see #1291).
+        let amax = m.iter().fold(T::RealField::zero(), |a, x| {
+            RealField::max(a, householder::component_max(x))
+        });
+        let mut scale = T::RealField::one();
+        if let Some(max) = T::RealField::max_value() {
+            let n: T::RealField = crate::convert(dim.value() as f64);
+            let headroom: T::RealField = crate::convert(64.0);
+            let limit = max.clone() / headroom / n.clone() / n;
+            let low = (T::RealField::one() / max).sqrt();
+            if amax > limit {
+                scale = amax / limit;
+            } else if !amax.is_zero() && amax < low {
+                scale = amax;
+            }
+        }
+        if scale != T::RealField::one() {
+            // Fail explicitly if scaling would annihilate a nonzero entry.
+            // This is preferable to claiming convergence to a different
+            // matrix. It is not a guarantee of componentwise relative accuracy.
+            for x in m.iter() {
+                let y = x.clone().unscale(scale.clone());
+                if !y.is_finite() || (!x.is_zero() && y.is_zero()) {
+                    return None;
+                }
+            }
+            m.unscale_mut(scale.clone());
         }
 
         let hess = Hessenberg::new_with_workspace(m, work);
@@ -323,7 +351,10 @@ where
             }
         }
 
-        t.scale_mut(amax_m);
+        t.scale_mut(scale);
+        if t.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
 
         Some((q, t))
     }
@@ -536,6 +567,11 @@ where
         }
     };
 
+    if !m.iter().all(|x| x.is_finite())
+        || q.as_ref().is_some_and(|q| q.iter().any(|x| !x.is_finite()))
+    {
+        return None;
+    }
     Some((q, m))
 }
 
