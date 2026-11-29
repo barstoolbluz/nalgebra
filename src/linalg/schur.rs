@@ -94,7 +94,7 @@ where
 
         let dim = m.shape_generic().0;
 
-        if m.iter().any(|x| !x.is_finite()) {
+        if !eps.is_finite() || eps < T::RealField::zero() || m.iter().any(|x| !x.is_finite()) {
             return None;
         }
 
@@ -176,6 +176,10 @@ where
         let (mut start, mut end) = Self::delimit_subproblem(&mut t, eps.clone(), dim.value() - 1);
 
         while end != start {
+            if max_niter != 0 && niter == max_niter {
+                return None;
+            }
+            niter += 1;
             let prev_start = start;
             let prev_end = end;
             let subdim = end - start + 1;
@@ -344,11 +348,6 @@ where
                 // No deflation occurred: count another QR step toward an exceptional shift.
                 kdefl += 1;
             }
-
-            niter += 1;
-            if niter == max_niter {
-                return None;
-            }
         }
 
         t.scale_mut(scale);
@@ -364,7 +363,7 @@ where
         let dim = t.nrows();
         let mut m = 0;
 
-        while m < dim - 1 {
+        while m + 1 < dim {
             let n = m + 1;
 
             if t[(n, m)].is_zero() {
@@ -376,7 +375,7 @@ where
             }
         }
 
-        if m == dim - 1 {
+        if m < dim {
             out[m] = t[(m, m)].clone();
         }
 
@@ -392,7 +391,7 @@ where
         let dim = t.nrows();
         let mut m = 0;
 
-        while m < dim - 1 {
+        while m + 1 < dim {
             let n = m + 1;
 
             if t[(n, m)].is_zero() {
@@ -426,7 +425,7 @@ where
             }
         }
 
-        if m == dim - 1 {
+        if m < dim {
             out[m] = MaybeUninit::new(NumComplex::new(t[(m, m)].clone(), T::zero()));
         }
     }
@@ -799,6 +798,17 @@ where
     /// Computes the eigenvalues of this matrix.
     #[must_use]
     pub fn eigenvalues(&self) -> Option<OVector<T, D>> {
+        self.try_eigenvalues(T::RealField::default_epsilon(), 0)
+    }
+
+    /// Attempts to compute eigenvalues without computing Schur vectors.
+    ///
+    /// Returns `None` on nonconvergence, nonfinite input or output, invalid
+    /// tolerance, or when the eigenvalues cannot be represented by `T`
+    /// (for example, non-real eigenvalues of a real matrix). A zero
+    /// iteration budget means unlimited iteration, as in [`Schur::try_new`].
+    #[must_use]
+    pub fn try_eigenvalues(&self, eps: T::RealField, max_niter: usize) -> Option<OVector<T, D>> {
         assert!(
             self.is_square(),
             "Unable to compute eigenvalues of a non-square matrix."
@@ -806,32 +816,29 @@ where
 
         let mut work = Matrix::zeros_generic(self.shape_generic().0, Const::<1>);
 
+        if !eps.is_finite() || eps < T::RealField::zero() || self.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+
         // Special case for 2x2 matrices.
         if self.nrows() == 2 {
             // TODO: can we avoid this slicing
             // (which is needed here just to transform D to U2)?
             let me = self.fixed_view::<2, 2>(0, 0);
             return match compute_2x2_eigvals(&me) {
-                Some((a, b)) => {
+                Some((a, b)) if a.is_finite() && b.is_finite() => {
                     work[0] = a;
                     work[1] = b;
                     Some(work)
                 }
-                None => None,
+                _ => None,
             };
         }
 
         // TODO: add balancing?
-        let schur = Schur::do_decompose(
-            self.clone_owned(),
-            &mut work,
-            T::RealField::default_epsilon(),
-            0,
-            false,
-        )
-        .unwrap();
+        let schur = Schur::do_decompose(self.clone_owned(), &mut work, eps, max_niter, false)?;
 
-        if Schur::do_eigenvalues(&schur.1, &mut work) {
+        if Schur::do_eigenvalues(&schur.1, &mut work) && work.iter().all(|x| x.is_finite()) {
             Some(work)
         } else {
             None
@@ -839,27 +846,50 @@ where
     }
 
     /// Computes the eigenvalues of this matrix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the matrix has non-finite entries, or if its eigenvalues are
+    /// not representable by `T`. Use [`Self::try_complex_eigenvalues`] to
+    /// handle these cases.
     #[must_use]
     pub fn complex_eigenvalues(&self) -> OVector<NumComplex<T>, D>
-    // TODO: add balancing?
+    where
+        T: RealField,
+        DefaultAllocator: Allocator<D>,
+    {
+        self.try_complex_eigenvalues(T::default_epsilon(), 0)
+            .unwrap()
+    }
+
+    /// Attempts to compute the complex eigenvalues without computing Schur vectors.
+    ///
+    /// For a finite square matrix, returns `None` if the Schur iteration does
+    /// not converge within `max_niter` total iterations. As with
+    /// [`Schur::try_new`], zero means no iteration limit. `eps` is the
+    /// tolerance used to determine when an entry has converged to zero.
+    /// Returns `None` for nonfinite input/output or invalid tolerance.
+    /// A successful call returns an empty vector for an empty matrix.
+    #[must_use]
+    pub fn try_complex_eigenvalues(
+        &self,
+        eps: T,
+        max_niter: usize,
+    ) -> Option<OVector<NumComplex<T>, D>>
     where
         T: RealField,
         DefaultAllocator: Allocator<D>,
     {
         let dim = self.shape_generic().0;
         let mut work = Matrix::zeros_generic(dim, Const::<1>);
-
-        let schur = Schur::do_decompose(
-            self.clone_owned(),
-            &mut work,
-            T::default_epsilon(),
-            0,
-            false,
-        )
-        .unwrap();
+        // TODO: add balancing?
+        let schur = Schur::do_decompose(self.clone_owned(), &mut work, eps, max_niter, false)?;
         let mut eig = Matrix::uninit(dim, Const::<1>);
         Schur::do_complex_eigenvalues(&schur.1, &mut eig);
         // Safety: eig has been fully initialized by do_complex_eigenvalues.
-        unsafe { eig.assume_init() }
+        let eig = unsafe { eig.assume_init() };
+        eig.iter()
+            .all(|x| x.re.is_finite() && x.im.is_finite())
+            .then_some(eig)
     }
 }

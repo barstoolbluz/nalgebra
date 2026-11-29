@@ -638,3 +638,44 @@ fn schur_2x2_rejects_unrepresentable_factors() {
     check!(f32);
     check!(f64);
 }
+
+#[test]
+fn schur_try_complex_eigenvalues_empty_and_exact_iteration_limit() {
+    let a = DMatrix::<f64>::zeros(0, 0);
+    assert!(
+        a.try_complex_eigenvalues(f64::EPSILON, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(a.eigenvalues().unwrap().is_empty());
+    let a = Matrix3::new(1.0_f64, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0);
+    assert!(a.try_complex_eigenvalues(f64::EPSILON, 1).is_some());
+    let a = Matrix3::new(6.0_f64, -11.0, 6.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+    assert!(a.try_complex_eigenvalues(f64::EPSILON, 1).is_none());
+    let values = a.try_complex_eigenvalues(f64::EPSILON, 500).unwrap();
+    for expected in [1.0, 2.0, 3.0] {
+        assert!(values.iter().any(|z| (z.re - expected).hypot(z.im) < 1e-12));
+    }
+    // A finite bound that is just sufficient must succeed, including a
+    // deflation on the last allowed step. This also checks that both APIs
+    // agree.
+    let first = (1..=500)
+        .find(|&n| a.try_complex_eigenvalues(f64::EPSILON, n).is_some())
+        .unwrap();
+    assert!(Schur::try_new(a, f64::EPSILON, first).is_some());
+    if first > 1 {
+        assert!(Schur::try_new(a, f64::EPSILON, first - 1).is_none());
+    }
+}
+
+#[test]
+fn schur_try_eigenvalues_reject_non_finite_and_invalid_tolerance() {
+    let a = DMatrix::<f64>::from_element(1, 1, f64::NAN);
+    assert!(a.try_complex_eigenvalues(f64::EPSILON, 10).is_none());
+    assert!(a.try_eigenvalues(f64::EPSILON, 10).is_none());
+    let a = Matrix3::<f64>::identity();
+    assert!(a.try_eigenvalues(-1.0, 10).is_none());
+    assert!(a.try_complex_eigenvalues(f64::NAN, 10).is_none());
+    let a = Matrix3::<Complex<f64>>::identity();
+    assert!(a.try_eigenvalues(f64::EPSILON, 10).is_some());
+}
